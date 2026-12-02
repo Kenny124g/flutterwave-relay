@@ -1,3 +1,4 @@
+import hmac
 import os
 import requests
 from flask import Flask, request, jsonify
@@ -93,6 +94,65 @@ def verify_now():
     v_data = verify_and_forward(transaction_id)
     return jsonify({"success": True, "status": v_data.get("status"), "tx_ref": v_data.get("tx_ref")})
 
+
+@app.route("/transfer-details", methods=["POST"])
+def transfer_details():
+    """Called only by our PMS server. Asks Flutterwave for bank-transfer details."""
+    secret = request.headers.get("X-Relay-Secret", "")
+    if not PMS_WEBHOOK_SECRET or not hmac.compare_digest(secret, PMS_WEBHOOK_SECRET):
+        return jsonify({"success": False, "error": "Unauthorized"}), 401
+
+    data = request.get_json(silent=True) or {}
+    tx_ref = str(data.get("tx_ref", "")).strip()
+    email = str(data.get("email", "")).strip()
+    name = str(data.get("name", "")).strip()
+
+    try:
+        amount = float(data.get("amount"))
+        if amount <= 0:
+            raise ValueError
+    except (TypeError, ValueError):
+        return jsonify({"success": False, "error": "Invalid amount"}), 400
+
+    if not tx_ref or not email:
+        return jsonify({"success": False, "error": "tx_ref and email are required"}), 400
+
+    payload = {
+        "tx_ref": tx_ref,
+        "amount": str(amount),
+        "currency": "NGN",
+        "email": email,
+        "fullname": name or "Hotel Guest",
+        "is_permanent": False,
+    }
+
+    try:
+        response = requests.post(
+            f"{FLW_BASE_URL}/charges?type=bank_transfer",
+            json=payload,
+            headers={"Authorization": f"Bearer {FLW_SECRET_KEY}"},
+            timeout=25,
+        )
+        result = response.json()
+    except Exception as e:
+        print(f"[TRANSFER] error {type(e).__name__}: {e}", flush=True)
+        return jsonify({"success": False, "error": "Could not reach the payment provider"}), 502
+
+    print(f"[TRANSFER] tx_ref={tx_ref} status={result.get('status')} message={result.get('message')}", flush=True)
+
+    auth = (result.get("meta") or {}).get("authorization") or {}
+    if result.get("status") != "success" or not auth.get("transfer_account"):
+        return jsonify({"success": False, "error": result.get("message") or "Transfer details unavailable"}), 400
+
+    return jsonify({
+        "success": True,
+        "account_number": auth.get("transfer_account"),
+        "bank": auth.get("transfer_bank"),
+        "amount": auth.get("transfer_amount", amount),
+        "expires_at": auth.get("account_expiration"),
+        "note": auth.get("transfer_note"),
+        "reference": auth.get("transfer_reference"),
+    })
 
 @app.route("/webhooks/flutterwave", methods=["POST"])
 def flutterwave_webhook():
