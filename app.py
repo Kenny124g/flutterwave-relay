@@ -1,4 +1,8 @@
 import hmac
+import base64
+import hashlib
+import json
+import time
 import os
 import requests
 from flask import Flask, request, jsonify
@@ -8,6 +12,7 @@ app = Flask(__name__)
 CORS(app, resources={
     r"/init-payment": {"origins": "https://hotelsprototype.pythonanywhere.com"},
     r"/verify-now": {"origins": "https://hotelsprototype.pythonanywhere.com"},
+    r"/transfer-details": {"origins": "https://hotelsprototype.pythonanywhere.com"},
 })
 
 FLW_SECRET_KEY = os.environ.get("FLUTTERWAVE_SECRET_KEY")
@@ -95,34 +100,39 @@ def verify_now():
     return jsonify({"success": True, "status": v_data.get("status"), "tx_ref": v_data.get("tx_ref")})
 
 
+def verify_ticket(ticket):
+    """Return the ticket's data if the signature is valid and it hasn't expired."""
+    try:
+        if not PMS_WEBHOOK_SECRET:
+            return None
+        body_b64, sig = str(ticket).split(".")
+        expected = hmac.new(
+            PMS_WEBHOOK_SECRET.encode(), ("ticket:" + body_b64).encode(), hashlib.sha256
+        ).hexdigest()
+        if not hmac.compare_digest(sig, expected):
+            return None
+        data = json.loads(base64.urlsafe_b64decode(body_b64 + "=" * (-len(body_b64) % 4)))
+        if data.get("exp", 0) < time.time():
+            return None
+        return data
+    except Exception:
+        return None
+
+
 @app.route("/transfer-details", methods=["POST"])
 def transfer_details():
-    """Called only by our PMS server. Asks Flutterwave for bank-transfer details."""
-    secret = request.headers.get("X-Relay-Secret", "")
-    if not PMS_WEBHOOK_SECRET or not hmac.compare_digest(secret, PMS_WEBHOOK_SECRET):
-        return jsonify({"success": False, "error": "Unauthorized"}), 401
-
-    data = request.get_json(silent=True) or {}
-    tx_ref = str(data.get("tx_ref", "")).strip()
-    email = str(data.get("email", "")).strip()
-    name = str(data.get("name", "")).strip()
-
-    try:
-        amount = float(data.get("amount"))
-        if amount <= 0:
-            raise ValueError
-    except (TypeError, ValueError):
-        return jsonify({"success": False, "error": "Invalid amount"}), 400
-
-    if not tx_ref or not email:
-        return jsonify({"success": False, "error": "tx_ref and email are required"}), 400
+    """Browser sends a ticket signed by our PMS. The amount comes from the ticket."""
+    body = request.get_json(silent=True) or {}
+    ticket = verify_ticket(body.get("ticket", ""))
+    if ticket is None:
+        return jsonify({"success": False, "error": "Invalid or expired ticket"}), 401
 
     payload = {
-        "tx_ref": tx_ref,
-        "amount": str(amount),
+        "tx_ref": ticket["tx_ref"],
+        "amount": str(ticket["amount"]),
         "currency": "NGN",
-        "email": email,
-        "fullname": name or "Hotel Guest",
+        "email": ticket["email"],
+        "fullname": ticket.get("name") or "Hotel Guest",
         "is_permanent": False,
     }
 
@@ -138,7 +148,7 @@ def transfer_details():
         print(f"[TRANSFER] error {type(e).__name__}: {e}", flush=True)
         return jsonify({"success": False, "error": "Could not reach the payment provider"}), 502
 
-    print(f"[TRANSFER] tx_ref={tx_ref} status={result.get('status')} message={result.get('message')}", flush=True)
+    print(f"[TRANSFER] tx_ref={ticket['tx_ref']} status={result.get('status')} message={result.get('message')}", flush=True)
 
     auth = (result.get("meta") or {}).get("authorization") or {}
     if result.get("status") != "success" or not auth.get("transfer_account"):
@@ -148,11 +158,11 @@ def transfer_details():
         "success": True,
         "account_number": auth.get("transfer_account"),
         "bank": auth.get("transfer_bank"),
-        "amount": auth.get("transfer_amount", amount),
+        "amount": auth.get("transfer_amount", ticket["amount"]),
         "expires_at": auth.get("account_expiration"),
-        "note": auth.get("transfer_note"),
         "reference": auth.get("transfer_reference"),
     })
+
 
 @app.route("/webhooks/flutterwave", methods=["POST"])
 def flutterwave_webhook():
