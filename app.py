@@ -178,14 +178,33 @@ def transfer_details():
     if result.get("status") != "success" or not auth.get("transfer_account"):
         return jsonify({"success": False, "error": result.get("message") or "Transfer details unavailable"}), 400
 
-    return jsonify({
+     details = {
         "success": True,
         "account_number": auth.get("transfer_account"),
         "bank": auth.get("transfer_bank"),
         "amount": auth.get("transfer_amount", ticket["amount"]),
         "expires_at": auth.get("account_expiration"),
         "reference": auth.get("transfer_reference"),
-    })
+    }
+
+    # Store them on the PMS so the resume page can show them later.
+    # If this fails the guest still gets their details; only resume is affected.
+    try:
+        requests.post(
+            pms_base_url() + "/webhooks/transfer-details",
+            json={
+                "tx_ref": ticket["tx_ref"],
+                "bank": details["bank"],
+                "account_number": details["account_number"],
+                "amount": details["amount"],
+            },
+            headers={"X-Relay-Secret": PMS_WEBHOOK_SECRET},
+            timeout=8,
+        )
+    except Exception as e:
+        print(f"[STORE DETAILS ERROR] {type(e).__name__}: {e}", flush=True)
+
+    return jsonify(details)
 
 @app.route("/verify-by-ref", methods=["POST"])
 def verify_by_ref():
