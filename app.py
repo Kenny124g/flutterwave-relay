@@ -9,11 +9,12 @@ from flask import Flask, request, jsonify
 from flask_cors import CORS
 
 app = Flask(__name__)
+PMS_ORIGIN = "https://hotelsprototype.pythonanywhere.com"
 CORS(app, resources={
-    r"/init-payment": {"origins": "https://hotelsprototype.pythonanywhere.com"},
-    r"/verify-now": {"origins": "https://hotelsprototype.pythonanywhere.com"},
-    r"/transfer-details": {"origins": "https://hotelsprototype.pythonanywhere.com"},
-    r"/verify-by-ref": {"origins": "https://hotelsprototype.pythonanywhere.com"},
+    r"/verify-now": {"origins": PMS_ORIGIN},
+    r"/transfer-details": {"origins": PMS_ORIGIN},
+    r"/verify-by-ref": {"origins": PMS_ORIGIN},
+    r"/init-card": {"origins": PMS_ORIGIN},
 })
 
 FLW_SECRET_KEY = os.environ.get("FLUTTERWAVE_SECRET_KEY")
@@ -22,6 +23,8 @@ FLW_BASE_URL = "https://api.flutterwave.com/v3"
 
 PMS_WEBHOOK_URL = os.environ.get("PMS_WEBHOOK_URL")
 PMS_WEBHOOK_SECRET = os.environ.get("PMS_WEBHOOK_SECRET")
+
+CARD_REF_SUFFIX = "-C"   # must match CARD_REF_SUFFIX in booking_service.py
 
 
 def pms_base_url():
@@ -48,6 +51,7 @@ def forward_result(v_data):
                 "transaction_id": v_data.get("id"),
                 "amount": v_data.get("amount"),
                 "currency": v_data.get("currency"),
+                "payment_type": v_data.get("payment_type"),
                 "event": event,
             },
             headers={"X-Relay-Secret": PMS_WEBHOOK_SECRET},
@@ -61,11 +65,12 @@ def forward_result(v_data):
 
 
 def verify_and_forward(transaction_id):
-    """Verify a transaction with Flutterwave directly, and forward the
-    genuine result to PythonAnywhere. Only the relay (holding the secret
-    key) can report the outcome - the browser never gets to claim it."""
+    """Verify with Flutterwave directly and forward the genuine result to the PMS."""
     headers = {"Authorization": f"Bearer {FLW_SECRET_KEY}"}
-    response = requests.get(f"{FLW_BASE_URL}/transactions/{transaction_id}/verify", headers=headers)
+    response = requests.get(
+        f"{FLW_BASE_URL}/transactions/{transaction_id}/verify",
+        headers=headers, timeout=20,
+    )
     verification = response.json()
     v_data = verification.get("data", {}) or {}
 
@@ -75,43 +80,6 @@ def verify_and_forward(transaction_id):
         forward_result(v_data)
 
     return v_data
-
-
-@app.route("/init-payment", methods=["POST"])
-def init_payment():
-    """Called directly by the guest's browser. Starts a Flutterwave
-    transaction and returns the checkout link."""
-    data = request.get_json()
-
-    headers = {"Authorization": f"Bearer {FLW_SECRET_KEY}"}
-    payload = {
-        "tx_ref": data["tx_ref"],
-        "amount": str(data["amount"]),
-        "currency": "NGN",
-        "redirect_url": data["redirect_url"],
-        "customer": {"email": data["email"]},
-    }
-
-    response = requests.post(f"{FLW_BASE_URL}/payments", json=payload, headers=headers)
-    result = response.json()
-
-    if result.get("status") != "success":
-        return jsonify({"success": False, "error": result.get("message")}), 400
-
-    return jsonify({"success": True, "link": result["data"]["link"]})
-
-
-@app.route("/verify-now", methods=["POST"])
-def verify_now():
-    """Called by the guest's browser right after returning from checkout,
-    to get an immediate answer instead of waiting on the webhook alone."""
-    data = request.get_json()
-    transaction_id = data.get("transaction_id")
-    if not transaction_id:
-        return jsonify({"success": False, "error": "transaction_id required"}), 400
-
-    v_data = verify_and_forward(transaction_id)
-    return jsonify({"success": True, "status": v_data.get("status"), "tx_ref": v_data.get("tx_ref")})
 
 
 def verify_ticket(ticket):
@@ -131,6 +99,81 @@ def verify_ticket(ticket):
         return data
     except Exception:
         return None
+
+
+@app.route("/init-card", methods=["POST"])
+def init_card():
+    """Start a hosted card checkout. Amount, email and reference all come from
+    the PMS-signed ticket. Nothing price-related is trusted from the browser."""
+    body = request.get_json(silent=True) or {}
+    ticket = verify_ticket(body.get("ticket", ""))
+    if ticket is None:
+        return jsonify({"success": False, "error": "Invalid or expired ticket"}), 401
+
+    payload = {
+        # Own reference: the transfer charge already used the plain tx_ref.
+        "tx_ref": ticket["tx_ref"] + CARD_REF_SUFFIX,
+        "amount": str(ticket["amount"]),
+        "currency": "NGN",
+        "redirect_url": pms_base_url() + "/book/callback",
+        "payment_options": "card",
+        "customer": {
+            "email": ticket["email"],
+            "name": ticket.get("name") or "Hotel Guest",
+        },
+        "customizations": {"title": "Room booking"},
+    }
+
+    try:
+        response = requests.post(
+            f"{FLW_BASE_URL}/payments",
+            json=payload,
+            headers={"Authorization": f"Bearer {FLW_SECRET_KEY}"},
+            timeout=25,
+        )
+        result = response.json()
+    except Exception as e:
+        print(f"[CARD] error {type(e).__name__}: {e}", flush=True)
+        return jsonify({"success": False, "error": "Could not reach the payment provider"}), 502
+
+    print(f"[CARD] tx_ref={payload['tx_ref']} status={result.get('status')} message={result.get('message')}", flush=True)
+
+    link = (result.get("data") or {}).get("link")
+    if result.get("status") != "success" or not link:
+        return jsonify({"success": False, "error": result.get("message") or "Card payment unavailable"}), 400
+
+    return jsonify({"success": True, "link": link})
+
+
+@app.route("/verify-now", methods=["POST"])
+def verify_now():
+    """Called by the callback page after checkout. Flutterwave is the source of truth."""
+    data = request.get_json(silent=True) or {}
+    transaction_id = data.get("transaction_id")
+    if not transaction_id:
+        return jsonify({"success": False, "error": "transaction_id required"}), 400
+
+    v_data = verify_and_forward(transaction_id)
+    return jsonify({"success": True, "status": v_data.get("status"), "tx_ref": v_data.get("tx_ref")})
+
+
+@app.route("/flutterwave-webhook", methods=["POST"])
+def flutterwave_webhook():
+    """Flutterwave -> relay. Catches card payments when the guest never returns
+    to the site. We ignore the payload's claims and re-verify by id."""
+    sent = request.headers.get("verif-hash", "")
+    if not FLW_SECRET_HASH or not sent or not hmac.compare_digest(sent, FLW_SECRET_HASH):
+        return jsonify({"error": "Invalid signature"}), 401
+
+    payload = request.get_json(silent=True) or {}
+    tx_id = (payload.get("data") or {}).get("id")
+    if tx_id:
+        try:
+            verify_and_forward(tx_id)
+        except Exception as e:
+            print(f"[FLW WEBHOOK ERROR] {type(e).__name__}: {e}", flush=True)
+            return jsonify({"error": "verify failed"}), 500   # Flutterwave retries
+    return jsonify({"status": "ok"}), 200
 
 
 @app.route("/transfer-details", methods=["POST"])
@@ -177,8 +220,6 @@ def transfer_details():
         "reference": auth.get("transfer_reference"),
     }
 
-    # Store the details on the PMS so the resume page can show them later.
-    # If this fails the guest still gets their details; only resume is affected.
     try:
         store = requests.post(
             pms_base_url() + "/webhooks/transfer-details",
@@ -200,8 +241,7 @@ def transfer_details():
 
 @app.route("/verify-by-ref", methods=["POST"])
 def verify_by_ref():
-    """The 'I've completed my payment' button. The PMS-signed ticket tells us
-    which reference to check; Flutterwave tells us the truth."""
+    """The 'I've completed my payment' button (bank transfer)."""
     body = request.get_json(silent=True) or {}
     ticket = verify_ticket(body.get("ticket", ""))
     if ticket is None:
@@ -222,12 +262,12 @@ def verify_by_ref():
     v_data = result.get("data") or {}
     print(f"[VERIFY-REF] tx_ref={ticket['tx_ref']} api_status={result.get('status')} flw_status={v_data.get('status')}", flush=True)
 
-    # "No transaction found" comes back as status=error: simply not paid yet.
     if result.get("status") != "success" or v_data.get("tx_ref") != ticket["tx_ref"]:
         return jsonify({"success": True, "status": "pending"})
 
-    forward_result(v_data)   # the PMS marks the booking paid before we reply
+    forward_result(v_data)
     return jsonify({"success": True, "status": v_data.get("status")})
+
 
 @app.route("/", methods=["GET"])
 def health_check():
