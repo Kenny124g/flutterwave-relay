@@ -147,14 +147,15 @@ def init_card():
 
 @app.route("/verify-now", methods=["POST"])
 def verify_now():
-    """Called by the callback page after checkout. Flutterwave is the source of truth."""
     data = request.get_json(silent=True) or {}
     transaction_id = data.get("transaction_id")
-    if not transaction_id:
-        return jsonify({"success": False, "error": "transaction_id required"}), 400
-
+    expected_ref = str(data.get("tx_ref") or "")
+    if not transaction_id or not expected_ref:
+        return jsonify({"success": False, "error": "transaction_id and tx_ref required"}), 400
     v_data = verify_and_forward(transaction_id)
-    return jsonify({"success": True, "status": v_data.get("status"), "tx_ref": v_data.get("tx_ref")})
+    if v_data.get("tx_ref") != expected_ref:
+        return jsonify({"success": True, "status": "unknown"})
+    return jsonify({"success": True, "status": v_data.get("status")})
 
 
 @app.route("/flutterwave-webhook", methods=["POST"])
