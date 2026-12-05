@@ -158,22 +158,41 @@ def verify_now():
     return jsonify({"success": True, "status": v_data.get("status")})
 
 
+def verify_ref_and_forward(tx_ref):
+    resp = requests.get(
+        f"{FLW_BASE_URL}/transactions/verify_by_reference",
+        params={"tx_ref": tx_ref},
+        headers={"Authorization": f"Bearer {FLW_SECRET_KEY}"},
+        timeout=20,
+    )
+    v_data = (resp.json().get("data") or {})
+    print(f"[VERIFY-REF-WH] tx_ref={tx_ref} flw_status={v_data.get('status')}", flush=True)
+    if v_data.get("tx_ref") == tx_ref:
+        forward_result(v_data)
+
+
 @app.route("/flutterwave-webhook", methods=["POST"])
 def flutterwave_webhook():
-    """Flutterwave -> relay. Catches card payments when the guest never returns
-    to the site. We ignore the payload's claims and re-verify by id."""
     sent = request.headers.get("verif-hash", "")
     if not FLW_SECRET_HASH or not sent or not hmac.compare_digest(sent, FLW_SECRET_HASH):
         return jsonify({"error": "Invalid signature"}), 401
 
     payload = request.get_json(silent=True) or {}
-    tx_id = (payload.get("data") or {}).get("id")
-    if tx_id:
-        try:
+    inner = payload.get("data") if isinstance(payload.get("data"), dict) else payload
+    tx_id = inner.get("id")
+    tx_ref = inner.get("tx_ref") or inner.get("txRef")
+    print(f"[FLW WEBHOOK] keys={list(payload.keys())} id={tx_id} ref={tx_ref}", flush=True)
+
+    try:
+        if tx_id:
             verify_and_forward(tx_id)
-        except Exception as e:
-            print(f"[FLW WEBHOOK ERROR] {type(e).__name__}: {e}", flush=True)
-            return jsonify({"error": "verify failed"}), 500   # Flutterwave retries
+        elif tx_ref:
+            verify_ref_and_forward(tx_ref)
+        else:
+            print("[FLW WEBHOOK] no id or reference in payload", flush=True)
+    except Exception as e:
+        print(f"[FLW WEBHOOK ERROR] {type(e).__name__}: {e}", flush=True)
+        return jsonify({"error": "verify failed"}), 500
     return jsonify({"status": "ok"}), 200
 
 
