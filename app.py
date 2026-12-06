@@ -152,6 +152,8 @@ def verify_now():
     expected_ref = str(data.get("tx_ref") or "")
     if not transaction_id or not expected_ref:
         return jsonify({"success": False, "error": "transaction_id and tx_ref required"}), 400
+    if not str(transaction_id).isdigit():
+        return jsonify({"success": False, "error": "invalid transaction_id"}), 400
     v_data = verify_and_forward(transaction_id)
     if v_data.get("tx_ref") != expected_ref:
         return jsonify({"success": True, "status": "unknown"})
