@@ -31,7 +31,13 @@ def pms_base_url():
     """https://yoursite.com/webhooks/flutterwave  ->  https://yoursite.com"""
     return (PMS_WEBHOOK_URL or "").rsplit("/webhooks/", 1)[0]
 
+class ForwardError(Exception):
+    pass
 
+
+@app.errorhandler(ForwardError)
+def handle_forward_error(e):
+    return jsonify({"success": True, "status": "pending"})
 def forward_result(v_data):
     """Send a final Flutterwave result to the PMS. Returns the event or None."""
     status = v_data.get("status")
@@ -57,9 +63,11 @@ def forward_result(v_data):
             headers={"X-Relay-Secret": PMS_WEBHOOK_SECRET},
             timeout=15,
         )
-        print(f"[FORWARD] sent to PMS, status_code={fwd_response.status_code}, body={fwd_response.text}", flush=True)
-    except Exception as e:
+        print(f"[FORWARD] status={fwd_response.status_code} body={fwd_response.text[:200]}", flush=True)
+        fwd_response.raise_for_status()
+    except requests.RequestException as e:
         print(f"[FORWARD ERROR] {type(e).__name__}: {e}", flush=True)
+        raise ForwardError from e
 
     return event
 
